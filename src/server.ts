@@ -144,7 +144,9 @@ export function createHandler(config: Config) {
 				const folder = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/") + 1) : "";
 				if (folder && !isValidKey(folder.slice(0, -1))) return;
 				const start = folder ? pathFor(folder.slice(0, -1)) : root;
-				const info = await lstat(start).catch((err: NodeJS.ErrnoException) => {
+				// The data folder itself may be a symbolic link (a common setup); folders below it
+				// must not be links leading somewhere else.
+				const info = await (start === root ? stat(start) : lstat(start)).catch((err: NodeJS.ErrnoException) => {
 					if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
 					throw err;
 				});
@@ -156,7 +158,11 @@ export function createHandler(config: Config) {
 					const full = join(entry.parentPath, entry.name);
 					const key = relative(root, full).split(sep).join("/");
 					if (!key.startsWith(prefix) || !isValidKey(key)) continue;
-					const info = await stat(full).catch(() => null);
+					// A file removed meanwhile (ENOENT) is left out; any other error fails the listing.
+					const info = await stat(full).catch((err: NodeJS.ErrnoException) => {
+						if (err.code === "ENOENT") return null;
+						throw err;
+					});
 					if (info) files.push({ key, size: info.size, lastModified: info.mtimeMs });
 				}
 			}).catch(() => {

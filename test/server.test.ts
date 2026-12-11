@@ -219,3 +219,22 @@ test("listing: a symbolic link out of the data folder lists nothing; an unreadab
 		await rm(join(dir, "locked"), { recursive: true, force: true });
 	}
 });
+
+test("listing works when the data folder itself is a symbolic link", async () => {
+	const { symlink, mkdtemp: tmp, writeFile, mkdir } = await import("node:fs/promises");
+	const real = await tmp(join(tmpdir(), "keyhole-real-"));
+	const linked = `${real}-link`;
+	await symlink(real, linked);
+	await mkdir(join(real, "2026", "11"), { recursive: true });
+	await writeFile(join(real, "2026", "11", "0123456789abcdef-a.txt"), "a");
+	const handle = createHandler({ dataDir: linked, tokens: [TOKEN], maxUploadBytes: 1024, port: 0, host: "127.0.0.1" });
+	const srv = createServer((req, res) => void handle(req, res));
+	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+	const addr = srv.address();
+	if (!addr || typeof addr === "string") throw new Error("no address");
+	const listed = (await (await fetch(`http://127.0.0.1:${addr.port}/f/?list=1`, { headers: auth })).json()) as { key: string }[];
+	srv.close();
+	await rm(linked, { force: true });
+	await rm(real, { recursive: true, force: true });
+	assert.deepEqual(listed.map((f) => f.key), ["2026/11/0123456789abcdef-a.txt"]);
+});
