@@ -134,15 +134,19 @@ export function createHandler(config: Config) {
 			}
 			const prefix = url.searchParams.get("prefix") ?? "";
 			const files: { key: string; size: number; lastModified: number }[] = [];
-			const entries = await readdir(root, { recursive: true, withFileTypes: true });
-			for (const entry of entries) {
-				if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
-				const full = join(entry.parentPath, entry.name);
-				const key = relative(root, full).split(sep).join("/");
-				if (!key.startsWith(prefix) || !isValidKey(key)) continue;
-				const info = await stat(full);
-				files.push({ key, size: info.size, lastModified: info.mtimeMs });
-			}
+			// Listed between changes, so a file in the middle of a move never shows up twice;
+			// a file removed meanwhile (stat fails) is simply left out.
+			await change(async () => {
+				const entries = await readdir(root, { recursive: true, withFileTypes: true });
+				for (const entry of entries) {
+					if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
+					const full = join(entry.parentPath, entry.name);
+					const key = relative(root, full).split(sep).join("/");
+					if (!key.startsWith(prefix) || !isValidKey(key)) continue;
+					const info = await stat(full).catch(() => null);
+					if (info) files.push({ key, size: info.size, lastModified: info.mtimeMs });
+				}
+			});
 			res.statusCode = 200;
 			res.setHeader("Content-Type", "application/json");
 			res.setHeader("Cache-Control", "no-store");
@@ -283,7 +287,9 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 		if (!target) return 409;
 		if (target.ino === source.ino && target.dev === source.dev) {
 			// The same directory entry under another spelling (case-insensitive disk): nothing to do.
-			if ((await realpath(from)) === (await realpath(to))) return 400;
+			// A file with a single link cannot be two hard links; Linux realpath does not fold
+			// case on such disks, so the link count decides.
+			if (source.nlink < 2 || (await realpath(from)) === (await realpath(to))) return 400;
 			// Two hard links to one file, e.g. left by a crash between link and rm: finish the move,
 			// including the time of the move.
 			const now = new Date();
