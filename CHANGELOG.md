@@ -3,7 +3,7 @@
 ## 0.8.0
 
 - New request `MOVE /f/<key>` with the target key in the header `X-Keyhole-Destination`. The plugin uses it for its trash, so moving a large video no longer goes through the phone.
-- It never replaces anything. If the same bytes are at the target already, the source is removed (`204`); if anything else is there, both stay and the answer is `409`. A hard link makes the move itself safe (the source is removed only once the target exists); file systems without hard links fall back to a checked rename. The moved file gets the time of the move as modification time. Moves run one at a time, so two opposite moves of identical files can never both drop their source, and a move left half-done by a crash (two hard links) is finished by the next one.
+- It never replaces anything. If the same bytes are at the target already, the source is removed (`204`); if anything else is there, both stay and the answer is `409`. A hard link makes the move itself safe (the source is removed only once the target exists); file systems without hard links fall back to a checked rename. The moved file gets the time of the move as modification time. Changes to stored files (finishing an upload, deleting, moving) run one at a time, so two opposite moves can never both drop their source and an upload arriving during a move is never removed or overwritten by it. A move left half-done by a crash (two hard links) is finished by the next one.
 - The target is a key, not a URL, so it works behind reverse proxies with a path prefix. The README lists the answers.
 - Older plugins never send it; the plugin falls back to copying when a server does not know `MOVE` yet.
 

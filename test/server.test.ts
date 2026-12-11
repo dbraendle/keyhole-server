@@ -175,3 +175,22 @@ test("move finishes a move left half-done by a crash (two hard links)", async ()
 	assert.equal(await read(to, "utf8"), "half moved");
 	await assert.rejects(read(from, "utf8"));
 });
+
+test("an upload racing a move is never lost", async () => {
+	const enc = (k: string) => k.split("/").map(encodeURIComponent).join("/");
+	const from = "2026/11/3333333333333333-busy.txt";
+	for (let i = 0; i < 20; i++) {
+		const to = `trash/2026-12-11.${(i % 9) + 1}/${from}-${i}`;
+		await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "old" });
+		const [moved, put] = await Promise.all([
+			fetch(`${base}/f/${enc(from)}`, { method: "MOVE", headers: { ...auth, "X-Keyhole-Destination": enc(to) } }),
+			fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: `new ${i}` }),
+		]);
+		assert.equal(put.status, 201);
+		assert.ok([201, 204].includes(moved.status));
+		// Whatever the order, the new upload is never removed by the move.
+		const at = await (await fetch(`${base}/f/${from}`, { headers: auth })).text();
+		const trashed = await (await fetch(`${base}/f/${enc(to)}`, { headers: auth })).text();
+		assert.ok([at, trashed].includes(`new ${i}`), `round ${i}: upload lost`);
+	}
+});

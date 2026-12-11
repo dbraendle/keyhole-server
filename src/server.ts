@@ -96,7 +96,14 @@ export function parseRange(header: string | undefined, size: number): { start: n
 
 export function createHandler(config: Config) {
 	const root = resolve(config.dataDir);
-	let moves: Promise<unknown> = Promise.resolve();
+	// Changes to the stored files (finishing an upload, deleting, moving) happen one at a time,
+	// so a move never sees a file change under it. Uploads stream to a temp file outside of it.
+	let changes: Promise<unknown> = Promise.resolve();
+	function change<T>(fn: () => Promise<T>): Promise<T> {
+		const run = changes.then(fn);
+		changes = run.catch(() => undefined);
+		return run;
+	}
 
 	function pathFor(key: string): string {
 		const full = resolve(root, ...key.split("/"));
@@ -201,7 +208,7 @@ export function createHandler(config: Config) {
 			});
 			try {
 				await pipeline(req, createWriteStream(tmp, { flags: "wx", mode: 0o600 }));
-				await rename(tmp, file);
+				await change(() => rename(tmp, file));
 			} catch {
 				await rm(tmp, { force: true });
 				if (received > config.maxUploadBytes) return send(res, 413, "too large");
@@ -211,7 +218,7 @@ export function createHandler(config: Config) {
 		}
 
 		if (method === "DELETE") {
-			await rm(file, { force: true });
+			await change(() => rm(file, { force: true }));
 			return send(res, 204);
 		}
 
@@ -225,10 +232,9 @@ export function createHandler(config: Config) {
 				return send(res, 400, "bad destination");
 			}
 			if (!isValidKey(target) || target === key) return send(res, 400, "bad destination");
-			// One move at a time: two opposite moves of identical files must not both drop their source.
-			const run = moves.then(() => move(file, pathFor(target)));
-			moves = run.catch(() => undefined);
-			const status = await run;
+			// One change at a time: two opposite moves of identical files must not both drop their
+			// source, and an upload must not land between the link and the removal of the source.
+			const status = await change(() => move(file, pathFor(target)));
 			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something else is at the destination" };
 			return send(res, status, text[status]);
 		}
@@ -301,7 +307,10 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 	}
 	const now = new Date();
 	await utimes(to, now, now);
-	await rm(from, { force: true });
+	// Remove the source only if it is still the file that was moved (belt and braces: the
+	// handler already keeps other changes out while a move runs).
+	const still = await stat(from).catch(() => null);
+	if (still && still.ino === source.ino && still.dev === source.dev) await rm(from, { force: true });
 	return 201;
 }
 
