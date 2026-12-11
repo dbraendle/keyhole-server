@@ -92,6 +92,18 @@ test("move: renames, never overwrites, needs the token", async () => {
 	const listed = (await (await fetch(`${base}/f/?list=1&prefix=trash/`, { headers: auth })).json()) as { key: string; lastModified: number }[];
 	assert.ok((listed.find((f) => f.key === to)?.lastModified ?? 0) > Date.now() - 60_000);
 
+	// Two opposite moves of identical files at the same moment never lose both.
+	const a = "2026/11/1111111111111111-race.txt";
+	const b = "trash/2026-12-11/2026/11/1111111111111111-race.txt";
+	for (let i = 0; i < 10; i++) {
+		await fetch(`${base}/f/${a}`, { method: "PUT", headers: auth, body: "same" });
+		await fetch(`${base}/f/${b}`, { method: "PUT", headers: auth, body: "same" });
+		await Promise.all([move(a, b), move(b, a)]);
+		const left = await Promise.all([a, b].map(async (k) => (await fetch(`${base}/f/${k}`, { headers: auth })).status));
+		assert.ok(left.includes(200), `round ${i}: both copies gone`);
+		await Promise.all([a, b].map((k) => fetch(`${base}/f/${k}`, { method: "DELETE", headers: auth })));
+	}
+
 	// And back again (restoring from the trash).
 	await fetch(`${base}/f/${from}`, { method: "DELETE", headers: auth });
 	assert.equal((await move(to, from)).status, 201);
@@ -148,4 +160,18 @@ test("lists files for the bearer token only", async () => {
 // The plugin (dbraendle/obsidian-keyhole, src/storage/keyhole-sign.ts) checks the same vector.
 test("signature matches the fixed vector shared with the plugin", () => {
 	assert.equal(signKey("t".repeat(64), "GET", "2026/11/a-b.mp4", 1_800_000_000), "ee4eae0625e36cfcb6c0ccb6b4440aa4cd0291a0add370a35217717eaf02d0d9");
+});
+
+test("move finishes a move left half-done by a crash (two hard links)", async () => {
+	const { move } = await import("../src/server.ts");
+	const { link, writeFile, readFile: read, mkdir } = await import("node:fs/promises");
+	const from = join(dir, "2026", "11", "2222222222222222-crash.txt");
+	const to = join(dir, "trash", "2026-12-11", "crash.txt");
+	await mkdir(join(dir, "2026", "11"), { recursive: true });
+	await mkdir(join(dir, "trash", "2026-12-11"), { recursive: true });
+	await writeFile(from, "half moved");
+	await link(from, to);
+	assert.equal(await move(from, to), 204);
+	assert.equal(await read(to, "utf8"), "half moved");
+	await assert.rejects(read(from, "utf8"));
 });

@@ -11,7 +11,7 @@
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
 import { createReadStream, createWriteStream } from "node:fs";
-import { link, mkdir, open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -96,6 +96,7 @@ export function parseRange(header: string | undefined, size: number): { start: n
 
 export function createHandler(config: Config) {
 	const root = resolve(config.dataDir);
+	let moves: Promise<unknown> = Promise.resolve();
 
 	function pathFor(key: string): string {
 		const full = resolve(root, ...key.split("/"));
@@ -224,7 +225,10 @@ export function createHandler(config: Config) {
 				return send(res, 400, "bad destination");
 			}
 			if (!isValidKey(target) || target === key) return send(res, 400, "bad destination");
-			const status = await move(file, pathFor(target));
+			// One move at a time: two opposite moves of identical files must not both drop their source.
+			const run = moves.then(() => move(file, pathFor(target)));
+			moves = run.catch(() => undefined);
+			const status = await run;
 			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something else is at the destination" };
 			return send(res, status, text[status]);
 		}
@@ -271,7 +275,13 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 	const settle = async (): Promise<204 | 400 | 409> => {
 		const target = await stat(to).catch(() => null);
 		if (!target) return 409;
-		if (target.ino === source.ino && target.dev === source.dev) return 400;
+		if (target.ino === source.ino && target.dev === source.dev) {
+			// The same directory entry under another spelling (case-insensitive disk): nothing to do.
+			if ((await realpath(from)) === (await realpath(to))) return 400;
+			// Two hard links to one file, e.g. left by a crash between link and rm: finish the move.
+			await rm(from, { force: true });
+			return 204;
+		}
 		if (!target.isFile() || !(await sameContent(from, to))) return 409;
 		await rm(from, { force: true });
 		return 204;
