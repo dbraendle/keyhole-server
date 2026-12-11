@@ -171,8 +171,11 @@ test("move finishes a move left half-done by a crash (two hard links)", async ()
 	await mkdir(join(dir, "trash", "2026-12-11"), { recursive: true });
 	await writeFile(from, "half moved");
 	await link(from, to);
+	const { utimes, stat: statOf } = await import("node:fs/promises");
+	await utimes(to, new Date(2001, 0, 1), new Date(2001, 0, 1));
 	assert.equal(await move(from, to), 204);
 	assert.equal(await read(to, "utf8"), "half moved");
+	assert.ok((await statOf(to)).mtimeMs > Date.now() - 60_000, "finished move gets the time of the move");
 	await assert.rejects(read(from, "utf8"));
 });
 

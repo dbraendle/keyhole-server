@@ -284,7 +284,10 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 		if (target.ino === source.ino && target.dev === source.dev) {
 			// The same directory entry under another spelling (case-insensitive disk): nothing to do.
 			if ((await realpath(from)) === (await realpath(to))) return 400;
-			// Two hard links to one file, e.g. left by a crash between link and rm: finish the move.
+			// Two hard links to one file, e.g. left by a crash between link and rm: finish the move,
+			// including the time of the move.
+			const now = new Date();
+			await utimes(to, now, now);
 			await rm(from, { force: true });
 			return 204;
 		}
