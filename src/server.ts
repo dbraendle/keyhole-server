@@ -11,7 +11,7 @@
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
 import { createReadStream, createWriteStream } from "node:fs";
-import { link, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -136,11 +136,21 @@ export function createHandler(config: Config) {
 			const files: { key: string; size: number; lastModified: number }[] = [];
 			// Listed between changes, so a file in the middle of a move never shows up twice;
 			// a file removed meanwhile (stat fails) is simply left out.
+			let listed = true;
 			await change(async () => {
-				// Start at the deepest folder the prefix names, not at the root of the storage.
+				// Start at the deepest folder the prefix names, not at the root of the storage. It must
+				// be a real folder inside the data folder (no symbolic link leading elsewhere). A folder
+				// that does not exist lists nothing; any other error is an error, never an empty list.
 				const folder = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/") + 1) : "";
 				if (folder && !isValidKey(folder.slice(0, -1))) return;
-				const entries = await readdir(folder ? pathFor(folder.slice(0, -1)) : root, { recursive: true, withFileTypes: true }).catch(() => []);
+				const start = folder ? pathFor(folder.slice(0, -1)) : root;
+				const info = await lstat(start).catch((err: NodeJS.ErrnoException) => {
+					if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+					throw err;
+				});
+				if (!info?.isDirectory()) return;
+				if (start !== root && !(await realpath(start)).startsWith((await realpath(root)) + sep)) return;
+				const entries = await readdir(start, { recursive: true, withFileTypes: true });
 				for (const entry of entries) {
 					if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
 					const full = join(entry.parentPath, entry.name);
@@ -149,7 +159,12 @@ export function createHandler(config: Config) {
 					const info = await stat(full).catch(() => null);
 					if (info) files.push({ key, size: info.size, lastModified: info.mtimeMs });
 				}
+			}).catch(() => {
+				listed = false;
 			});
+			// A folder that cannot be read is an error, never an empty list: a client deciding
+			// what may be deleted must not take "could not look" for "nothing there".
+			if (!listed) return send(res, 500, "listing failed");
 			res.statusCode = 200;
 			res.setHeader("Content-Type", "application/json");
 			res.setHeader("Cache-Control", "no-store");
@@ -296,13 +311,14 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 		if (code === "ENOTDIR") return 409;
 		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV" && code !== "ENOSYS") throw err;
 		if (await stat(to).then(() => true, () => false)) return settle();
+		// Another file system (nested mount): rename cannot cross it either, and a copy here
+		// would be visible half-written. Say so (the file stays untouched); the plugin then
+		// copies through the device.
+		if (code === "EXDEV") return 501;
 		// The time of the move goes onto the file first, so a crash right after the rename
 		// leaves no target with the old time.
 		const now = new Date();
 		await utimes(from, now, now);
-		// Another file system (nested mount): rename cannot cross it either, and a copy here
-		// would be visible half-written. Say so; the plugin then copies through the device.
-		if (code === "EXDEV") return 501;
 		await rename(from, to);
 	}
 	const now = new Date();

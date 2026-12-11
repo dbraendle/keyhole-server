@@ -198,3 +198,24 @@ test("an upload racing a move is never lost", async () => {
 		assert.ok([at, trashed].includes(`new ${i}`), `round ${i}: upload lost`);
 	}
 });
+
+test("listing: a symbolic link out of the data folder lists nothing; an unreadable folder is an error", async () => {
+	const { symlink, mkdtemp: tmp, writeFile, mkdir, chmod } = await import("node:fs/promises");
+	const outside = await tmp(join(tmpdir(), "keyhole-outside-"));
+	await writeFile(join(outside, "secret.txt"), "x");
+	await symlink(outside, join(dir, "linked"));
+	const viaLink = await fetch(`${base}/f/?list=1&prefix=linked/`, { headers: auth });
+	assert.equal(viaLink.status, 200);
+	assert.deepEqual(await viaLink.json(), []);
+	await rm(outside, { recursive: true, force: true });
+	await rm(join(dir, "linked"), { force: true });
+
+	if (process.getuid?.() !== 0) {
+		await mkdir(join(dir, "locked", "inner"), { recursive: true });
+		await chmod(join(dir, "locked"), 0o000);
+		const locked = await fetch(`${base}/f/?list=1&prefix=locked/inner/`, { headers: auth });
+		await chmod(join(dir, "locked"), 0o755);
+		assert.notEqual(locked.status, 200, "an unreadable folder must not look empty");
+		await rm(join(dir, "locked"), { recursive: true, force: true });
+	}
+});
