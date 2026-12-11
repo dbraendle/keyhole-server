@@ -20,6 +20,8 @@ A minimal private file store for the [Keyhole plugin for Obsidian](https://githu
 - `400` invalid target, or the target is the source itself (also another spelling of it on a case-insensitive disk).
 - `501` the target is on another file system (nested mount); the client copies instead.
 
+Keep the data folder on one file system: a move across a mount inside it is refused (`501`), and the plugin then copies the file through the device instead.
+
 Servers before 0.8 answer `405` with an `Allow` header that does not list `MOVE`.
 
 Signed URLs (`?ke=<expiry>&ks=<hmac>`) let audio and video players stream without a token. The signature is an HMAC over method, key and expiry, made with a key derived from the token. Signed URLs are valid for GET and HEAD only, and for at most 7 days.
