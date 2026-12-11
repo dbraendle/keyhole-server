@@ -7,6 +7,7 @@ A minimal private file store for the [Keyhole plugin for Obsidian](https://githu
 | `PUT /f/<key>` | Bearer token | upload (atomic: temp file + rename) |
 | `GET /f/<key>`, `HEAD /f/<key>` | Bearer token **or** signed URL | download, with Range support for streaming |
 | `DELETE /f/<key>` | Bearer token | delete |
+| `MOVE /f/<key>` with `X-Keyhole-Destination: <key>` | Bearer token | move on the server (the plugin's trash); never overwrites: `412` if the target exists, `404` if the source is missing |
 | `GET /f/?list=1[&prefix=…]` | Bearer token | JSON list of stored files |
 | `GET /health` | none | health check |
 

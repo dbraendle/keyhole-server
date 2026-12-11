@@ -5,12 +5,13 @@
  *   GET    /f/<key>   download (bearer token or signed URL), supports Range
  *   HEAD   /f/<key>   metadata
  *   DELETE /f/<key>   delete (bearer token)
+ *   MOVE   /f/<key>   move to the key in X-Keyhole-Destination (bearer token), never overwrites
  *   GET    /health    liveness check, no auth
  *
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { link, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -213,9 +214,49 @@ export function createHandler(config: Config) {
 			return send(res, 204);
 		}
 
-		res.setHeader("Allow", "GET, HEAD, PUT, DELETE");
+		// MOVE: the plugin's trash. The target is a key (not a URL), so it works behind
+		// reverse proxies that serve the server under a path prefix.
+		if (method === "MOVE") {
+			let target: string;
+			try {
+				target = decodeURIComponent(String(req.headers["x-keyhole-destination"] ?? ""));
+			} catch {
+				return send(res, 400, "bad destination");
+			}
+			if (!isValidKey(target) || target === key) return send(res, 400, "bad destination");
+			const status = await move(file, pathFor(target));
+			return send(res, status, status === 201 ? "moved" : status === 404 ? "not found" : "destination exists");
+		}
+
+		res.setHeader("Allow", "GET, HEAD, PUT, DELETE, MOVE");
 		return send(res, 405, "method not allowed");
 	};
+}
+
+/**
+ * Moves a file without ever replacing another one: a hard link fails if the target exists,
+ * and the source is only removed once the link is in place. File systems without hard links
+ * (some network shares) fall back to a checked rename.
+ */
+export async function move(from: string, to: string): Promise<201 | 404 | 412> {
+	try {
+		if (!(await stat(from)).isFile()) return 404;
+	} catch {
+		return 404;
+	}
+	await mkdir(dirname(to), { recursive: true });
+	try {
+		await link(from, to);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "EEXIST") return 412;
+		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV" && code !== "ENOSYS") throw err;
+		if (await stat(to).then(() => true, () => false)) return 412;
+		await rename(from, to);
+		return 201;
+	}
+	await rm(from, { force: true });
+	return 201;
 }
 
 async function loadTokens(): Promise<string[]> {

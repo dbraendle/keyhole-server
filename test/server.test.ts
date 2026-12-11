@@ -53,6 +53,34 @@ test("put, get, range, delete", async () => {
 	assert.equal((await fetch(`${base}/f/${key}`, { headers: auth })).status, 404);
 });
 
+test("move: renames, never overwrites, needs the token", async () => {
+	const from = "2026/11/0123456789abcdef-move.txt";
+	const to = "trash/2026-12-11/2026/11/0123456789abcdef-move.txt";
+	const enc = (k: string) => k.split("/").map(encodeURIComponent).join("/");
+	const move = (key: string, target: string, headers: Record<string, string> = auth) =>
+		fetch(`${base}/f/${enc(key)}`, { method: "MOVE", headers: { ...headers, "X-Keyhole-Destination": enc(target) } });
+	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "keep me" });
+
+	assert.equal((await move(from, to, {})).status, 401);
+	assert.equal((await move(from, "../escape.txt")).status, 400);
+	assert.equal((await move(from, from)).status, 400);
+	assert.equal((await move(from, to)).status, 201);
+	assert.equal((await fetch(`${base}/f/${from}`, { headers: auth })).status, 404);
+	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
+	assert.equal((await move(from, to)).status, 404);
+
+	// An existing target is never replaced; both files stay as they are.
+	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "other" });
+	assert.equal((await move(from, to)).status, 412);
+	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
+	assert.equal(await (await fetch(`${base}/f/${from}`, { headers: auth })).text(), "other");
+
+	// And back again (restoring from the trash).
+	await fetch(`${base}/f/${from}`, { method: "DELETE", headers: auth });
+	assert.equal((await move(to, from)).status, 201);
+	assert.equal(await (await fetch(`${base}/f/${from}`, { headers: auth })).text(), "keep me");
+});
+
 test("signed URLs allow GET only, and expire", async () => {
 	const key = "a/b.mp4";
 	await fetch(`${base}/f/${key}`, { method: "PUT", headers: auth, body: "video" });
