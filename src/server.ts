@@ -10,8 +10,8 @@
  *
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
-import { createReadStream, createWriteStream } from "node:fs";
-import { link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { copyFile, link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -253,13 +253,26 @@ export async function sameContent(a: string, b: string): Promise<boolean> {
 	const [sa, sb] = await Promise.all([stat(a), stat(b)]);
 	if (sa.size !== sb.size) return false;
 	const [fa, fb] = await Promise.all([open(a, "r"), open(b, "r")]);
+	// Reads may return fewer bytes than asked for: fill each chunk completely before comparing,
+	// and advance by what was really read, so no range is ever skipped.
+	const fill = async (handle: typeof fa, buf: Buffer, length: number, pos: number): Promise<number> => {
+		let got = 0;
+		while (got < length) {
+			const { bytesRead } = await handle.read(buf, got, length - got, pos + got);
+			if (bytesRead === 0) break;
+			got += bytesRead;
+		}
+		return got;
+	};
 	try {
 		const size = 1024 * 1024;
 		const ba = Buffer.alloc(size);
 		const bb = Buffer.alloc(size);
-		for (let pos = 0; pos < sa.size; pos += size) {
-			const [ra, rb] = await Promise.all([fa.read(ba, 0, size, pos), fb.read(bb, 0, size, pos)]);
-			if (ra.bytesRead !== rb.bytesRead || !ba.subarray(0, ra.bytesRead).equals(bb.subarray(0, rb.bytesRead))) return false;
+		for (let pos = 0; pos < sa.size; ) {
+			const length = Math.min(size, sa.size - pos);
+			const [ga, gb] = await Promise.all([fill(fa, ba, length, pos), fill(fb, bb, length, pos)]);
+			if (ga !== length || gb !== length || !ba.subarray(0, length).equals(bb.subarray(0, length))) return false;
+			pos += length;
 		}
 		return true;
 	} finally {
@@ -312,6 +325,22 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 		if (code === "ENOTDIR") return 409;
 		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV" && code !== "ENOSYS") throw err;
 		if (await stat(to).then(() => true, () => false)) return settle();
+		// The time of the move goes onto the file first, so a crash right after the rename
+		// leaves no target with the old time.
+		const now = new Date();
+		await utimes(from, now, now);
+		if (code === "EXDEV") {
+			// Another file system (nested mount): rename cannot cross it either. Copy without
+			// ever replacing (fails if the target appeared), then the source goes below.
+			try {
+				await copyFile(from, to, constants.COPYFILE_EXCL);
+			} catch (copyErr) {
+				if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") return settle();
+				throw copyErr;
+			}
+			await rm(from, { force: true });
+			return 201;
+		}
 		await rename(from, to);
 	}
 	const now = new Date();

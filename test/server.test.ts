@@ -197,3 +197,18 @@ test("an upload racing a move is never lost", async () => {
 		assert.ok([at, trashed].includes(`new ${i}`), `round ${i}: upload lost`);
 	}
 });
+
+test("sameContent never skips a range on short reads", async () => {
+	const { sameContent } = await import("../src/server.ts");
+	const { writeFile } = await import("node:fs/promises");
+	const a = join(dir, "short-a.bin");
+	const b = join(dir, "short-b.bin");
+	const big = Buffer.alloc(3 * 1024 * 1024 + 7, 1);
+	const other = Buffer.from(big);
+	other[2 * 1024 * 1024 + 3] = 2; // one byte differs deep inside
+	await writeFile(a, big);
+	await writeFile(b, other);
+	assert.equal(await sameContent(a, b), false);
+	await writeFile(b, big);
+	assert.equal(await sameContent(a, b), true);
+});
