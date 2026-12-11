@@ -5,12 +5,13 @@
  *   GET    /f/<key>   download (bearer token or signed URL), supports Range
  *   HEAD   /f/<key>   metadata
  *   DELETE /f/<key>   delete (bearer token)
+ *   MOVE   /f/<key>   move to the key in X-Keyhole-Destination (bearer token), never overwrites
  *   GET    /health    liveness check, no auth
  *
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -95,6 +96,14 @@ export function parseRange(header: string | undefined, size: number): { start: n
 
 export function createHandler(config: Config) {
 	const root = resolve(config.dataDir);
+	// Changes to the stored files (finishing an upload, deleting, moving) happen one at a time,
+	// so a move never sees a file change under it. Uploads stream to a temp file outside of it.
+	let changes: Promise<unknown> = Promise.resolve();
+	function change<T>(fn: () => Promise<T>): Promise<T> {
+		const run = changes.then(fn);
+		changes = run.catch(() => undefined);
+		return run;
+	}
 
 	function pathFor(key: string): string {
 		const full = resolve(root, ...key.split("/"));
@@ -125,15 +134,43 @@ export function createHandler(config: Config) {
 			}
 			const prefix = url.searchParams.get("prefix") ?? "";
 			const files: { key: string; size: number; lastModified: number }[] = [];
-			const entries = await readdir(root, { recursive: true, withFileTypes: true });
-			for (const entry of entries) {
-				if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
-				const full = join(entry.parentPath, entry.name);
-				const key = relative(root, full).split(sep).join("/");
-				if (!key.startsWith(prefix) || !isValidKey(key)) continue;
-				const info = await stat(full);
-				files.push({ key, size: info.size, lastModified: info.mtimeMs });
-			}
+			// Listed between changes, so a file in the middle of a move never shows up twice;
+			// a file removed meanwhile (stat fails) is simply left out.
+			let listed = true;
+			await change(async () => {
+				// Start at the deepest folder the prefix names, not at the root of the storage. It must
+				// be a real folder inside the data folder (no symbolic link leading elsewhere). A folder
+				// that does not exist lists nothing; any other error is an error, never an empty list.
+				const folder = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/") + 1) : "";
+				if (folder && !isValidKey(folder.slice(0, -1))) return;
+				const start = folder ? pathFor(folder.slice(0, -1)) : root;
+				// The data folder itself may be a symbolic link (a common setup); folders below it
+				// must not be links leading somewhere else.
+				const info = await (start === root ? stat(start) : lstat(start)).catch((err: NodeJS.ErrnoException) => {
+					if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+					throw err;
+				});
+				if (!info?.isDirectory()) return;
+				if (start !== root && !(await realpath(start)).startsWith((await realpath(root)) + sep)) return;
+				const entries = await readdir(start, { recursive: true, withFileTypes: true });
+				for (const entry of entries) {
+					if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
+					const full = join(entry.parentPath, entry.name);
+					const key = relative(root, full).split(sep).join("/");
+					if (!key.startsWith(prefix) || !isValidKey(key)) continue;
+					// A file removed meanwhile (ENOENT) is left out; any other error fails the listing.
+					const info = await stat(full).catch((err: NodeJS.ErrnoException) => {
+						if (err.code === "ENOENT") return null;
+						throw err;
+					});
+					if (info) files.push({ key, size: info.size, lastModified: info.mtimeMs });
+				}
+			}).catch(() => {
+				listed = false;
+			});
+			// A folder that cannot be read is an error, never an empty list: a client deciding
+			// what may be deleted must not take "could not look" for "nothing there".
+			if (!listed) return send(res, 500, "listing failed");
 			res.statusCode = 200;
 			res.setHeader("Content-Type", "application/json");
 			res.setHeader("Cache-Control", "no-store");
@@ -199,7 +236,7 @@ export function createHandler(config: Config) {
 			});
 			try {
 				await pipeline(req, createWriteStream(tmp, { flags: "wx", mode: 0o600 }));
-				await rename(tmp, file);
+				await change(() => rename(tmp, file));
 			} catch {
 				await rm(tmp, { force: true });
 				if (received > config.maxUploadBytes) return send(res, 413, "too large");
@@ -209,13 +246,94 @@ export function createHandler(config: Config) {
 		}
 
 		if (method === "DELETE") {
-			await rm(file, { force: true });
+			await change(() => rm(file, { force: true }));
 			return send(res, 204);
 		}
 
-		res.setHeader("Allow", "GET, HEAD, PUT, DELETE");
+		// MOVE: the plugin's trash. The target is a key (not a URL), so it works behind
+		// reverse proxies that serve the server under a path prefix.
+		if (method === "MOVE") {
+			let target: string;
+			try {
+				target = decodeURIComponent(String(req.headers["x-keyhole-destination"] ?? ""));
+			} catch {
+				return send(res, 400, "bad destination");
+			}
+			if (!isValidKey(target) || target === key) return send(res, 400, "bad destination");
+			// One change at a time: two opposite moves of identical files must not both drop their
+			// source, and an upload must not land between the link and the removal of the source.
+			const status = await change(() => move(file, pathFor(target)));
+			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something is at the destination", 501: "cannot move across file systems" };
+			return send(res, status, text[status]);
+		}
+
+		res.setHeader("Allow", "GET, HEAD, PUT, DELETE, MOVE");
 		return send(res, 405, "method not allowed");
 	};
+}
+
+/**
+ * Moves a file without ever replacing another one. The answer is the HTTP status:
+ * - 201: moved. The target gets the current time as modification time (it was moved now).
+ * - 204: a move left half-done by a crash (two hard links to one file) was finished.
+ * - 404: no file at the source.
+ * - 409: something is at the target (a file, even with the same bytes, a folder, a file
+ *   where a folder would have to be); nothing changes. A move never merges into an existing
+ *   file: that would turn any copy at the target into the last one without the caller knowing.
+ * - 400: source and target are the same file (e.g. a case variant on a case-insensitive disk).
+ * - 501: the target is on another file system; the caller copies instead.
+ * A hard link fails if the target exists, and the source is only removed once the link is in
+ * place. File systems without hard links (some network shares) fall back to a checked rename.
+ */
+export async function move(from: string, to: string): Promise<201 | 204 | 400 | 404 | 409 | 501> {
+	const source = await stat(from).catch(() => null);
+	if (!source?.isFile()) return 404;
+
+	const settle = async (): Promise<204 | 400 | 409> => {
+		const target = await stat(to).catch(() => null);
+		if (!target) return 409;
+		if (target.ino === source.ino && target.dev === source.dev) {
+			// The same directory entry under another spelling (case-insensitive disk): nothing to do.
+			// A file with a single link cannot be two hard links; Linux realpath does not fold
+			// case on such disks, so the link count decides.
+			if (source.nlink < 2 || (await realpath(from)) === (await realpath(to))) return 400;
+			// Two hard links to one file, e.g. left by a crash between link and rm: finish the move,
+			// including the time of the move.
+			const now = new Date();
+			await utimes(to, now, now);
+			await rm(from, { force: true });
+			return 204;
+		}
+		return 409;
+	};
+
+	if (await stat(to).then(() => true, () => false)) return settle();
+	try {
+		await mkdir(dirname(to), { recursive: true });
+		await link(from, to);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "EEXIST") return settle();
+		if (code === "ENOTDIR") return 409;
+		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV" && code !== "ENOSYS") throw err;
+		if (await stat(to).then(() => true, () => false)) return settle();
+		// Another file system (nested mount): rename cannot cross it either, and a copy here
+		// would be visible half-written. Say so (the file stays untouched); the plugin then
+		// copies through the device.
+		if (code === "EXDEV") return 501;
+		// The time of the move goes onto the file first, so a crash right after the rename
+		// leaves no target with the old time.
+		const now = new Date();
+		await utimes(from, now, now);
+		await rename(from, to);
+	}
+	const now = new Date();
+	await utimes(to, now, now);
+	// Remove the source only if it is still the file that was moved (belt and braces: the
+	// handler already keeps other changes out while a move runs).
+	const still = await stat(from).catch(() => null);
+	if (still && still.ino === source.ino && still.dev === source.dev) await rm(from, { force: true });
+	return 201;
 }
 
 async function loadTokens(): Promise<string[]> {

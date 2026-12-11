@@ -7,8 +7,22 @@ A minimal private file store for the [Keyhole plugin for Obsidian](https://githu
 | `PUT /f/<key>` | Bearer token | upload (atomic: temp file + rename) |
 | `GET /f/<key>`, `HEAD /f/<key>` | Bearer token **or** signed URL | download, with Range support for streaming |
 | `DELETE /f/<key>` | Bearer token | delete |
+| `MOVE /f/<key>` with `X-Keyhole-Destination: <key>` | Bearer token | move on the server (the plugin's trash), never overwrites; see below |
 | `GET /f/?list=1[&prefix=…]` | Bearer token | JSON list of stored files |
 | `GET /health` | none | health check |
+
+`MOVE` takes the target as a key, not a URL, so it works behind reverse proxies with a path prefix. The header value is the key as it is (valid keys contain nothing that needs encoding); percent-encoding per path segment is accepted too. The answer is one of:
+
+- `201` moved; the target gets the time of the move as its modification time.
+- `204` a move left half-done by a crash (the file under both names) was finished.
+- `404` no file at the source. After a lost answer, a client that retries gets this; it should then check the target.
+- `409` something is at the target, even a file with the same bytes, a folder, or a file where a folder would have to be. Nothing was changed. A move never merges into an existing file.
+- `400` invalid target, or the target is the source itself (also another spelling of it on a case-insensitive disk).
+- `501` the target is on another file system (nested mount); the client copies instead.
+
+Keep the data folder on one file system: a move across a mount inside it is refused (`501`), and the plugin then copies the file through the device instead.
+
+Servers before 0.8 answer `405` with an `Allow` header that does not list `MOVE`.
 
 Signed URLs (`?ke=<expiry>&ks=<hmac>`) let audio and video players stream without a token. The signature is an HMAC over method, key and expiry, made with a key derived from the token. Signed URLs are valid for GET and HEAD only, and for at most 7 days.
 
