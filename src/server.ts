@@ -11,7 +11,7 @@
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
 import { createReadStream, createWriteStream } from "node:fs";
-import { link, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -225,7 +225,8 @@ export function createHandler(config: Config) {
 			}
 			if (!isValidKey(target) || target === key) return send(res, 400, "bad destination");
 			const status = await move(file, pathFor(target));
-			return send(res, status, status === 201 ? "moved" : status === 404 ? "not found" : "destination exists");
+			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something else is at the destination" };
+			return send(res, status, text[status]);
 		}
 
 		res.setHeader("Allow", "GET, HEAD, PUT, DELETE, MOVE");
@@ -233,28 +234,63 @@ export function createHandler(config: Config) {
 	};
 }
 
-/**
- * Moves a file without ever replacing another one: a hard link fails if the target exists,
- * and the source is only removed once the link is in place. File systems without hard links
- * (some network shares) fall back to a checked rename.
- */
-export async function move(from: string, to: string): Promise<201 | 404 | 412> {
+/** True if both files hold the same bytes. Read in pieces, so large videos need little memory. */
+export async function sameContent(a: string, b: string): Promise<boolean> {
+	const [sa, sb] = await Promise.all([stat(a), stat(b)]);
+	if (sa.size !== sb.size) return false;
+	const [fa, fb] = await Promise.all([open(a, "r"), open(b, "r")]);
 	try {
-		if (!(await stat(from)).isFile()) return 404;
-	} catch {
-		return 404;
+		const size = 1024 * 1024;
+		const ba = Buffer.alloc(size);
+		const bb = Buffer.alloc(size);
+		for (let pos = 0; pos < sa.size; pos += size) {
+			const [ra, rb] = await Promise.all([fa.read(ba, 0, size, pos), fb.read(bb, 0, size, pos)]);
+			if (ra.bytesRead !== rb.bytesRead || !ba.subarray(0, ra.bytesRead).equals(bb.subarray(0, rb.bytesRead))) return false;
+		}
+		return true;
+	} finally {
+		await Promise.all([fa.close(), fb.close()]);
 	}
-	await mkdir(dirname(to), { recursive: true });
+}
+
+/**
+ * Moves a file without ever replacing another one. The answer is the HTTP status:
+ * - 201: moved. The target gets the current time as modification time (it was moved now).
+ * - 204: the same bytes are at the target already; the source was removed.
+ * - 404: no file at the source.
+ * - 409: something else is at the target (another file, a folder, a file where a folder
+ *   would have to be); both stay as they are.
+ * - 400: source and target are the same file (e.g. a case variant on a case-insensitive disk).
+ * A hard link fails if the target exists, and the source is only removed once the link is in
+ * place. File systems without hard links (some network shares) fall back to a checked rename.
+ */
+export async function move(from: string, to: string): Promise<201 | 204 | 400 | 404 | 409> {
+	const source = await stat(from).catch(() => null);
+	if (!source?.isFile()) return 404;
+
+	const settle = async (): Promise<204 | 400 | 409> => {
+		const target = await stat(to).catch(() => null);
+		if (!target) return 409;
+		if (target.ino === source.ino && target.dev === source.dev) return 400;
+		if (!target.isFile() || !(await sameContent(from, to))) return 409;
+		await rm(from, { force: true });
+		return 204;
+	};
+
+	if (await stat(to).then(() => true, () => false)) return settle();
 	try {
+		await mkdir(dirname(to), { recursive: true });
 		await link(from, to);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "EEXIST") return 412;
+		if (code === "EEXIST") return settle();
+		if (code === "ENOTDIR") return 409;
 		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV" && code !== "ENOSYS") throw err;
-		if (await stat(to).then(() => true, () => false)) return 412;
+		if (await stat(to).then(() => true, () => false)) return settle();
 		await rename(from, to);
-		return 201;
 	}
+	const now = new Date();
+	await utimes(to, now, now);
 	await rm(from, { force: true });
 	return 201;
 }

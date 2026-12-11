@@ -69,11 +69,28 @@ test("move: renames, never overwrites, needs the token", async () => {
 	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
 	assert.equal((await move(from, to)).status, 404);
 
-	// An existing target is never replaced; both files stay as they are.
+	// Another file at the target is never replaced; both stay as they are.
 	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "other" });
-	assert.equal((await move(from, to)).status, 412);
+	assert.equal((await move(from, to)).status, 409);
 	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
 	assert.equal(await (await fetch(`${base}/f/${from}`, { headers: auth })).text(), "other");
+	// A truncated copy at the target is not "the same file" either.
+	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "keep" });
+	assert.equal((await move(from, to)).status, 409);
+	// The same bytes at the target: the source is dropped, nothing is lost.
+	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "keep me" });
+	assert.equal((await move(from, to)).status, 204);
+	assert.equal((await fetch(`${base}/f/${from}`, { headers: auth })).status, 404);
+	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
+	// A folder at the target, or a file where a folder would have to be: 409.
+	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "x" });
+	assert.equal((await move(from, "trash/2026-12-11")).status, 409);
+	assert.equal((await move(from, `${to}/below`)).status, 409);
+	await fetch(`${base}/f/${from}`, { method: "DELETE", headers: auth });
+
+	// A moved file gets the time of the move, not the time of its upload.
+	const listed = (await (await fetch(`${base}/f/?list=1&prefix=trash/`, { headers: auth })).json()) as { key: string; lastModified: number }[];
+	assert.ok((listed.find((f) => f.key === to)?.lastModified ?? 0) > Date.now() - 60_000);
 
 	// And back again (restoring from the trash).
 	await fetch(`${base}/f/${from}`, { method: "DELETE", headers: auth });
