@@ -10,8 +10,8 @@
  *
  * No dependencies beyond Node.js. Put it behind a TLS-terminating reverse proxy.
  */
-import { constants, createReadStream, createWriteStream } from "node:fs";
-import { copyFile, link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { link, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -137,7 +137,10 @@ export function createHandler(config: Config) {
 			// Listed between changes, so a file in the middle of a move never shows up twice;
 			// a file removed meanwhile (stat fails) is simply left out.
 			await change(async () => {
-				const entries = await readdir(root, { recursive: true, withFileTypes: true });
+				// Start at the deepest folder the prefix names, not at the root of the storage.
+				const folder = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/") + 1) : "";
+				if (folder && !isValidKey(folder.slice(0, -1))) return;
+				const entries = await readdir(folder ? pathFor(folder.slice(0, -1)) : root, { recursive: true, withFileTypes: true }).catch(() => []);
 				for (const entry of entries) {
 					if (!entry.isFile() || entry.name.startsWith(".upload-")) continue;
 					const full = join(entry.parentPath, entry.name);
@@ -239,7 +242,7 @@ export function createHandler(config: Config) {
 			// One change at a time: two opposite moves of identical files must not both drop their
 			// source, and an upload must not land between the link and the removal of the source.
 			const status = await change(() => move(file, pathFor(target)));
-			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something else is at the destination" };
+			const text = { 201: "moved", 204: "", 400: "same file", 404: "not found", 409: "something is at the destination", 501: "cannot move across file systems" };
 			return send(res, status, text[status]);
 		}
 
@@ -248,50 +251,20 @@ export function createHandler(config: Config) {
 	};
 }
 
-/** True if both files hold the same bytes. Read in pieces, so large videos need little memory. */
-export async function sameContent(a: string, b: string): Promise<boolean> {
-	const [sa, sb] = await Promise.all([stat(a), stat(b)]);
-	if (sa.size !== sb.size) return false;
-	const [fa, fb] = await Promise.all([open(a, "r"), open(b, "r")]);
-	// Reads may return fewer bytes than asked for: fill each chunk completely before comparing,
-	// and advance by what was really read, so no range is ever skipped.
-	const fill = async (handle: typeof fa, buf: Buffer, length: number, pos: number): Promise<number> => {
-		let got = 0;
-		while (got < length) {
-			const { bytesRead } = await handle.read(buf, got, length - got, pos + got);
-			if (bytesRead === 0) break;
-			got += bytesRead;
-		}
-		return got;
-	};
-	try {
-		const size = 1024 * 1024;
-		const ba = Buffer.alloc(size);
-		const bb = Buffer.alloc(size);
-		for (let pos = 0; pos < sa.size; ) {
-			const length = Math.min(size, sa.size - pos);
-			const [ga, gb] = await Promise.all([fill(fa, ba, length, pos), fill(fb, bb, length, pos)]);
-			if (ga !== length || gb !== length || !ba.subarray(0, length).equals(bb.subarray(0, length))) return false;
-			pos += length;
-		}
-		return true;
-	} finally {
-		await Promise.all([fa.close(), fb.close()]);
-	}
-}
-
 /**
  * Moves a file without ever replacing another one. The answer is the HTTP status:
  * - 201: moved. The target gets the current time as modification time (it was moved now).
- * - 204: the same bytes are at the target already; the source was removed.
+ * - 204: a move left half-done by a crash (two hard links to one file) was finished.
  * - 404: no file at the source.
- * - 409: something else is at the target (another file, a folder, a file where a folder
- *   would have to be); both stay as they are.
+ * - 409: something is at the target (a file, even with the same bytes, a folder, a file
+ *   where a folder would have to be); nothing changes. A move never merges into an existing
+ *   file: that would turn any copy at the target into the last one without the caller knowing.
  * - 400: source and target are the same file (e.g. a case variant on a case-insensitive disk).
+ * - 501: the target is on another file system; the caller copies instead.
  * A hard link fails if the target exists, and the source is only removed once the link is in
  * place. File systems without hard links (some network shares) fall back to a checked rename.
  */
-export async function move(from: string, to: string): Promise<201 | 204 | 400 | 404 | 409> {
+export async function move(from: string, to: string): Promise<201 | 204 | 400 | 404 | 409 | 501> {
 	const source = await stat(from).catch(() => null);
 	if (!source?.isFile()) return 404;
 
@@ -310,9 +283,7 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 			await rm(from, { force: true });
 			return 204;
 		}
-		if (!target.isFile() || !(await sameContent(from, to))) return 409;
-		await rm(from, { force: true });
-		return 204;
+		return 409;
 	};
 
 	if (await stat(to).then(() => true, () => false)) return settle();
@@ -329,18 +300,9 @@ export async function move(from: string, to: string): Promise<201 | 204 | 400 | 
 		// leaves no target with the old time.
 		const now = new Date();
 		await utimes(from, now, now);
-		if (code === "EXDEV") {
-			// Another file system (nested mount): rename cannot cross it either. Copy without
-			// ever replacing (fails if the target appeared), then the source goes below.
-			try {
-				await copyFile(from, to, constants.COPYFILE_EXCL);
-			} catch (copyErr) {
-				if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") return settle();
-				throw copyErr;
-			}
-			await rm(from, { force: true });
-			return 201;
-		}
+		// Another file system (nested mount): rename cannot cross it either, and a copy here
+		// would be visible half-written. Say so; the plugin then copies through the device.
+		if (code === "EXDEV") return 501;
 		await rename(from, to);
 	}
 	const now = new Date();

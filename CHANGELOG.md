@@ -2,11 +2,9 @@
 
 ## 0.8.0
 
-- New request `MOVE /f/<key>` with the target key in the header `X-Keyhole-Destination`. The plugin uses it for its trash, so moving a large video no longer goes through the phone.
-- It never replaces anything. If the same bytes are at the target already, the source is removed (`204`); if anything else is there, both stay and the answer is `409`. A hard link makes the move itself safe (the source is removed only once the target exists); file systems without hard links fall back to a checked rename. The moved file gets the time of the move as modification time. Changes to stored files (finishing an upload, deleting, moving) run one at a time, so two opposite moves can never both drop their source and an upload arriving during a move is never removed or overwritten by it. A move left half-done by a crash (two hard links) is finished by the next one, also setting the time of the move. A move to another spelling of the same name on a case-insensitive disk changes nothing (400), also on Linux.
-- Listing runs between changes and leaves out a file removed meanwhile, instead of failing with 500.
-- The byte comparison behind `204` reads every range completely, also when the disk returns short reads. Across file systems (nested mounts) a move copies without replacing and then removes the source; on disks without hard links the time of the move is set before the rename.
-- The target is a key, not a URL, so it works behind reverse proxies with a path prefix. The README lists the answers.
+- New request `MOVE /f/<key>` with the target key in the header `X-Keyhole-Destination`. The plugin uses it for its trash, so moving a large video no longer goes through the phone. The target is a key, not a URL, so it works behind reverse proxies with a path prefix. The README lists the answers.
+- It never replaces anything and never merges: if anything is at the target, even the same bytes, the answer is `409` and nothing changes. A hard link makes the move itself safe (the source is removed only once the target exists); file systems without hard links fall back to a checked rename, with the time of the move set first. Across file systems the answer is `501` and the plugin copies instead. A move left half-done by a crash is finished by the next one (`204`). The moved file gets the time of the move.
+- Changes to stored files (finishing an upload, deleting, moving) and listings run one at a time, so an upload arriving during a move is never removed or overwritten by it, and a listing never shows a file under both names. Listings start at the folder the prefix names instead of the whole storage, and leave out a file removed meanwhile instead of failing with 500.
 - Older plugins never send it; the plugin falls back to copying when a server does not know `MOVE` yet.
 
 ## 0.7.1

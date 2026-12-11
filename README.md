@@ -14,10 +14,11 @@ A minimal private file store for the [Keyhole plugin for Obsidian](https://githu
 `MOVE` takes the target as a key, not a URL, so it works behind reverse proxies with a path prefix. The header value is the key as it is (valid keys contain nothing that needs encoding); percent-encoding per path segment is accepted too. The answer is one of:
 
 - `201` moved; the target gets the time of the move as its modification time.
-- `204` the same bytes are at the target already; the source was removed.
+- `204` a move left half-done by a crash (the file under both names) was finished.
 - `404` no file at the source. After a lost answer, a client that retries gets this; it should then check the target.
-- `409` something else is at the target (another file, a folder, or a file where a folder would have to be). Nothing was changed.
-- `400` invalid target, or the target is the source itself.
+- `409` something is at the target, even a file with the same bytes, a folder, or a file where a folder would have to be. Nothing was changed. A move never merges into an existing file.
+- `400` invalid target, or the target is the source itself (also another spelling of it on a case-insensitive disk).
+- `501` the target is on another file system (nested mount); the client copies instead.
 
 Servers before 0.8 answer `405` with an `Allow` header that does not list `MOVE`.
 

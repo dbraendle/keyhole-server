@@ -77,11 +77,12 @@ test("move: renames, never overwrites, needs the token", async () => {
 	// A truncated copy at the target is not "the same file" either.
 	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "keep" });
 	assert.equal((await move(from, to)).status, 409);
-	// The same bytes at the target: the source is dropped, nothing is lost.
+	// Even the same bytes at the target: nothing is merged, both stay (the caller picks another target).
 	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "keep me" });
-	assert.equal((await move(from, to)).status, 204);
-	assert.equal((await fetch(`${base}/f/${from}`, { headers: auth })).status, 404);
+	assert.equal((await move(from, to)).status, 409);
+	assert.equal(await (await fetch(`${base}/f/${from}`, { headers: auth })).text(), "keep me");
 	assert.equal(await (await fetch(`${base}/f/${to}`, { headers: auth })).text(), "keep me");
+	await fetch(`${base}/f/${from}`, { method: "DELETE", headers: auth });
 	// A folder at the target, or a file where a folder would have to be: 409.
 	await fetch(`${base}/f/${from}`, { method: "PUT", headers: auth, body: "x" });
 	assert.equal((await move(from, "trash/2026-12-11")).status, 409);
@@ -196,19 +197,4 @@ test("an upload racing a move is never lost", async () => {
 		const trashed = await (await fetch(`${base}/f/${enc(to)}`, { headers: auth })).text();
 		assert.ok([at, trashed].includes(`new ${i}`), `round ${i}: upload lost`);
 	}
-});
-
-test("sameContent never skips a range on short reads", async () => {
-	const { sameContent } = await import("../src/server.ts");
-	const { writeFile } = await import("node:fs/promises");
-	const a = join(dir, "short-a.bin");
-	const b = join(dir, "short-b.bin");
-	const big = Buffer.alloc(3 * 1024 * 1024 + 7, 1);
-	const other = Buffer.from(big);
-	other[2 * 1024 * 1024 + 3] = 2; // one byte differs deep inside
-	await writeFile(a, big);
-	await writeFile(b, other);
-	assert.equal(await sameContent(a, b), false);
-	await writeFile(b, big);
-	assert.equal(await sameContent(a, b), true);
 });
